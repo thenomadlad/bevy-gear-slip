@@ -41,7 +41,7 @@ pub fn plugin(app: &mut App) {
     // Spawn the main camera.
     app.add_systems(
         Startup,
-        (camera.spawn(), long_chain.spawn(), sootball.spawn()),
+        (camera.spawn(), examples_testing.spawn(), sootball.spawn()),
     );
 }
 
@@ -79,7 +79,7 @@ const PALETTE: [Color; 6] = [
 
 /// One gear for the debug scenes. A non-zero `velocity` makes it a driver (slate blue);
 /// everything else is a follower (olive).
-fn example_gear(teeth: usize, at: Vec2, velocity: f32) -> impl Scene {
+fn example_gear(teeth: u8, at: Vec2, velocity: f32) -> impl Scene {
     let (body, hub) = if velocity != 0.0 {
         (PALETTE[2], PALETTE[0])
     } else {
@@ -99,8 +99,9 @@ fn example_gear(teeth: usize, at: Vec2, velocity: f32) -> impl Scene {
 
 /// A zig-zag chain of 10 gears; only the first one is a driver.
 /// With 12 teeth on the driver and 8 on the last gear, the end turns at -1.5x.
+#[expect(dead_code, reason = "kept to switch back to")]
 fn long_chain() -> impl Scene {
-    const TEETH: [usize; 10] = [12, 6, 10, 8, 6, 12, 8, 10, 6, 8];
+    const TEETH: [u8; 10] = [12, 6, 10, 8, 6, 12, 8, 10, 6, 8];
 
     let mut at = Vec2::new(-1440.0, -100.0);
     let mut gears = vec![example_gear(TEETH[0], at, 1.0)];
@@ -119,7 +120,6 @@ fn long_chain() -> impl Scene {
 }
 
 /// Debug layout: three scenes on the top row, two on the bottom row.
-#[expect(dead_code, reason = "kept to switch back to while debugging")]
 fn examples_testing() -> impl Scene {
     let md = meshing_distance;
     let mut gears = Vec::new();

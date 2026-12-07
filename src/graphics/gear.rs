@@ -1,4 +1,7 @@
-use avian2d::dynamics::rigid_body::{AngularVelocity, RigidBody};
+use avian2d::{
+    collision::collider::{Collider, CollidingEntities, Sensor},
+    dynamics::rigid_body::{AngularVelocity, RigidBody},
+};
 use bevy::prelude::*;
 
 use crate::physics::gear_train::Driver;
@@ -7,16 +10,30 @@ use crate::physics::gear_train::Driver;
 pub(crate) const TOOTH_PITCH: f32 = 125.6637;
 /// Side of the (square, for now) tooth: half the pitch, so teeth and gaps are equal.
 const TOOTH_SIZE: f32 = TOOTH_PITCH / 2.0;
+pub(crate) const TOOTH_REACH: f32 = TOOTH_SIZE / 2.0;
 const HUB_RATIO: f32 = 0.3;
 
 /// Center-to-center distance at which two gears' teeth interlock.
-pub(crate) fn meshing_distance(a_teeth: usize, b_teeth: usize) -> f32 {
+pub(crate) fn meshing_distance(a_teeth: u8, b_teeth: u8) -> f32 {
     body_radius(a_teeth) + body_radius(b_teeth) + TOOTH_SIZE / 2.0
+}
+
+pub(crate) fn meshed_angle(
+    a_pos: Vec2,
+    a_angle: f32,
+    a_teeth: u8,
+    b_pos: Vec2,
+    b_teeth: u8,
+) -> f32 {
+    let phi = (b_pos - a_pos).to_angle();
+    let phase_a = (a_teeth as f32 * (phi - a_angle) / std::f32::consts::TAU).rem_euclid(1.0);
+    (phi + std::f32::consts::PI - std::f32::consts::TAU * (0.5 - phase_a) / b_teeth as f32)
+        .rem_euclid(std::f32::consts::TAU)
 }
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct GearProps {
-    pub tooth_count: usize,
+    pub tooth_count: u8,
     pub body_color: Color,
     pub hub_color: Color,
     pub angular_velocity: f32,
@@ -27,14 +44,25 @@ pub(crate) struct GearProps {
 pub(crate) struct Gear;
 
 #[derive(Component, Default, Clone, Debug)]
-#[require(AngularVelocity)]
+#[require(AngularVelocity, CollidingEntities, Sensor)]
 pub(crate) struct Rotor {
-    pub teeth: usize,
+    pub teeth: u8,
+}
+
+#[derive(Component, Clone, Debug)]
+pub(crate) struct Tooth {
+    _index: u8,
+    _private: (),
 }
 
 /// Calculated from a circumference for the number of teeth of [`TOOTH_PITCH`] length
-fn body_radius(tooth_count: usize) -> f32 {
+fn body_radius(tooth_count: u8) -> f32 {
     tooth_count as f32 * TOOTH_PITCH / std::f32::consts::TAU
+}
+
+/// Circle through the flat tips of the teeth.
+pub(crate) fn outer_radius(tooth_count: u8) -> f32 {
+    body_radius(tooth_count) + TOOTH_REACH
 }
 
 impl Gear {
@@ -42,7 +70,7 @@ impl Gear {
         let body_radius = body_radius(props.tooth_count);
         let driver_or_none = Some(props.angular_velocity)
             .filter(|v| *v != 0.0)
-            .map(|v| bsn! { Driver AngularVelocity(v) });
+            .map(|omega| bsn! { Driver { omega } });
 
         bsn! {
             Gear
@@ -51,6 +79,7 @@ impl Gear {
             Children [
                 Rotor { teeth: {props.tooth_count}}
                 RigidBody::Kinematic
+                Collider::circle({outer_radius(props.tooth_count)})
                 Transform
                 Visibility
                 @{driver_or_none}
@@ -71,13 +100,14 @@ impl Gear {
     }
 }
 
-fn teeth(count: usize, body_radius: f32, color: Color) -> impl SceneList {
+fn teeth(count: u8, body_radius: f32, color: Color) -> impl SceneList {
     (0..count)
-        .map(|i| {
-            let angle = i as f32 * (std::f32::consts::TAU / count as f32);
+        .map(|index| {
+            let angle = index as f32 * (std::f32::consts::TAU / count as f32);
             let pos = Vec2::from_angle(angle) * body_radius;
 
             bsn! {
+                ~{Tooth { _index: index, _private: () }}
                 Mesh2d(asset_value(Rectangle::from_length(TOOTH_SIZE)))
                 MeshMaterial2d::<ColorMaterial>(asset_value(color))
                 Transform::from_xyz(pos.x, pos.y, 0.0).with_rotation(Quat::from_rotation_z(angle))
@@ -86,13 +116,94 @@ fn teeth(count: usize, body_radius: f32, color: Color) -> impl SceneList {
         .collect::<Vec<_>>()
 }
 
+/// Helpers for tests, here and in other modules, that look inside a real gear.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::f32::consts::{PI, TAU};
+
+    use super::*;
+
+    /// Checks that B has a gap exactly where A has a tooth, at the point where the gears touch.
+    ///
+    /// Each offset is the angle from that gear's tooth 0 to the contact point, divided by the
+    /// angle of one tooth, so both are in teeth. A is measured anticlockwise and B clockwise:
+    /// at the contact point, those two directions are the same. The fractional part of the
+    /// difference is 0 when two teeth collide head-on, and 0.5 when a tooth sits in a gap.
+    #[track_caller]
+    pub(crate) fn assert_meshed(
+        a_pos: Vec2,
+        a_angle: f32,
+        a_teeth: u8,
+        b_pos: Vec2,
+        b_angle: f32,
+        b_teeth: u8,
+    ) {
+        let angle_a_to_b = (b_pos - a_pos).to_angle();
+        let angle_b_to_a = angle_a_to_b + PI;
+        let single_tooth_angle_a = TAU / a_teeth as f32;
+        let single_tooth_angle_b = TAU / b_teeth as f32;
+
+        // angle from each gear's tooth 0 to the contact point, in teeth
+        let a_offset = (angle_a_to_b - a_angle) / single_tooth_angle_a;
+        let b_offset = (b_angle - angle_b_to_a) / single_tooth_angle_b; // flipped: B is clockwise
+
+        let gap = (a_offset - b_offset).rem_euclid(1.0);
+        assert!(
+            (gap - 0.5).abs() < 1e-3,
+            "Offset is not correct - we are off by {gap} teeth (expected 0.5), a_offset={a_offset} b_offset={b_offset}"
+        );
+    }
+
+    pub(crate) fn children(world: &World, e: Entity) -> Vec<Entity> {
+        world
+            .get::<Children>(e)
+            .map(|c| c.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The child of a gear that turns: it has the `Rotor`, the collider, and the teeth.
+    pub(crate) fn rotor_of(world: &World, gear: Entity) -> Entity {
+        children(world, gear)
+            .into_iter()
+            .find(|&e| world.get::<Rotor>(e).is_some())
+            .expect("gear has a rotor child")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
 
     use bevy::{asset::AssetPlugin, mesh::VertexAttributeValues, scene::ScenePlugin};
 
+    use super::test_support::{assert_meshed, children, rotor_of};
     use super::*;
+
+    #[test]
+    fn meshed_angle_puts_a_gap_opposite_a_tooth() {
+        let a = Vec2::ZERO;
+        for (direction, a_angle, a_teeth, b_teeth) in [
+            (0.0, 0.0, 12, 6),
+            (45.0, 0.3, 12, 8),
+            (-60.0, 2.0, 7, 9),
+            (180.0, -1.0, 10, 10),
+        ] {
+            let b =
+                Vec2::from_angle(f32::to_radians(direction)) * meshing_distance(a_teeth, b_teeth);
+            let b_angle = meshed_angle(a, a_angle, a_teeth, b, b_teeth);
+            assert_meshed(a, a_angle, a_teeth, b, b_angle, b_teeth);
+        }
+    }
+
+    #[test]
+    fn meshed_angle_stays_meshed_under_ratio_rotation() {
+        let (a, b) = (Vec2::ZERO, Vec2::new(meshing_distance(12, 6), 0.0));
+        let b_angle = meshed_angle(a, 0.3, 12, b, 6);
+        // A turns by δ, so B turns by −δ·12/6.
+        for delta in [0.1, 1.0, 5.0] {
+            assert_meshed(a, 0.3 + delta, 12, b, b_angle - delta * 2.0, 6);
+        }
+    }
 
     fn app() -> App {
         let mut app = App::new();
@@ -107,7 +218,7 @@ mod tests {
         app
     }
 
-    fn spawn_gear(world: &mut World, tooth_count: usize, angular_velocity: f32) -> Entity {
+    fn spawn_gear(world: &mut World, tooth_count: u8, angular_velocity: f32) -> Entity {
         world
             .spawn_scene(bsn! {
                 @Gear { @tooth_count: tooth_count, @angular_velocity: angular_velocity }
@@ -116,22 +227,8 @@ mod tests {
             .id()
     }
 
-    fn children(world: &World, e: Entity) -> Vec<Entity> {
-        world
-            .get::<Children>(e)
-            .map(|c| c.to_vec())
-            .unwrap_or_default()
-    }
-
     fn named(world: &World, e: Entity, name: &str) -> bool {
         world.get::<Name>(e).is_some_and(|n| n.as_str() == name)
-    }
-
-    fn rotor_of(world: &World, gear: Entity) -> Entity {
-        children(world, gear)
-            .into_iter()
-            .find(|&e| world.get::<Rotor>(e).is_some())
-            .expect("gear has a rotor child")
     }
 
     /// Farthest vertex from the mesh origin: the radius, for a circle.
@@ -203,8 +300,11 @@ mod tests {
 
         let gear = spawn_gear(world, 10, 1.5);
         let driver = rotor_of(world, gear);
-        assert!(world.get::<Driver>(driver).is_some());
-        assert_eq!(world.get::<AngularVelocity>(driver).unwrap().0, 1.5);
+        let maybe_driver_component = world.get::<Driver>(driver);
+        assert!(matches!(
+            maybe_driver_component,
+            Some(Driver { omega: 1.5 })
+        ));
 
         let gear = spawn_gear(world, 10, 0.0);
         let follower = rotor_of(world, gear);

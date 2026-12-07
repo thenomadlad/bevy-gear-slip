@@ -44,12 +44,70 @@ pub(crate) fn meshed_angle(
     b_angle.rem_euclid(TAU)
 }
 
+/// Where one gear of a train sits, and how far it is turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Placement {
+    pub teeth: u8,
+    pub at: Vec2,
+    /// The direction of the gear's tooth 0, anticlockwise from +x.
+    pub angle: f32,
+}
+
+impl Placement {
+    fn compute_next_for(&self, link: &Link) -> Placement {
+        // tooth sweep angle
+        let tooth_sweep_angle = TAU / self.teeth as f32;
+        // tooth n of the previous gear, anticlockwise from its tooth 0
+        let tooth_n_angle = self.angle + link.after_tooth as f32 * tooth_sweep_angle;
+        // the gap clockwise after tooth n: half a tooth back
+        let gap_angle = tooth_n_angle - 0.5 * tooth_sweep_angle;
+
+        // the next gear sits out along the gap
+        let this_to_next = Vec2::from_angle(gap_angle) * meshing_distance(self.teeth, link.teeth);
+        let next_at = self.at + this_to_next;
+        // and its tooth 0 points back along the gap, into it
+        let next_angle = (gap_angle + PI).rem_euclid(TAU);
+
+        Placement {
+            teeth: link.teeth,
+            at: next_at,
+            angle: next_angle,
+        }
+    }
+}
+
+/// One more gear in a chain. It has `teeth` teeth, and its tooth 0 goes into the gap that
+/// comes clockwise after tooth `after_tooth` of the gear before it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Link {
+    pub teeth: u8,
+    pub after_tooth: u8,
+}
+
+/// Lines gears up in one chain, from a driver whose tooth 0 points at 0 rad.
+pub(crate) fn place_train(driver_teeth: u8, driver_at: Vec2, links: &[Link]) -> Vec<Placement> {
+    let driver = Placement {
+        teeth: driver_teeth,
+        at: driver_at,
+        angle: 0.0,
+    };
+
+    let followers = links.iter().scan(driver, |previous, link| {
+        *previous = previous.compute_next_for(link);
+        Some(*previous)
+    });
+
+    std::iter::once(driver).chain(followers).collect()
+}
+
 #[derive(Default, Clone, Debug)]
 pub(crate) struct GearProps {
     pub tooth_count: u8,
     pub body_color: Color,
     pub hub_color: Color,
     pub angular_velocity: f32,
+    /// The direction of the gear's tooth 0 at spawn, anticlockwise from +x.
+    pub angle: f32,
 }
 
 #[derive(SceneComponent, Default, Clone, Debug)]
@@ -94,7 +152,9 @@ impl Gear {
                 Rotor { teeth: {props.tooth_count}}
                 RigidBody::Kinematic
                 Collider::circle({outer_radius(props.tooth_count)})
-                Transform
+                // On the rotor, not the `Gear`: the solver writes global angles to the rotor,
+                // so a turned parent would add its own angle to every snap.
+                Transform::from_rotation({Quat::from_rotation_z(props.angle)})
                 Visibility
                 @{driver_or_none}
                 Children [
@@ -228,6 +288,131 @@ mod tests {
         // A turns by δ, so B turns by −δ·12/6.
         for delta in [0.1, 1.0, 5.0] {
             assert_meshed(a, 0.3 + delta, 12, b, b_angle - delta * 2.0, 6);
+        }
+    }
+
+    // --- gear train factory ---
+
+    /// Fails unless two angles point the same way, whatever whole turns lie between them.
+    #[track_caller]
+    fn assert_same_direction(actual: f32, expected: f32, what: &str) {
+        let difference = (actual - expected).rem_euclid(TAU);
+        let error = difference.min(TAU - difference);
+        assert!(
+            error < 1e-4,
+            "{what}: expected {expected} rad, got {actual} rad (off by {error} rad, mod TAU)"
+        );
+    }
+
+    #[track_caller]
+    fn assert_same_point(actual: Vec2, expected: Vec2, what: &str) {
+        let error = actual.distance(expected);
+        assert!(
+            error < 1e-3,
+            "{what}: expected {expected}, got {actual} (off by {error} px)"
+        );
+    }
+
+    /// The driver's tooth 0 points at 0 rad: that is "position 0".
+    #[test]
+    fn train_of_one_is_the_driver_with_tooth_0_at_0_rad() {
+        let driver_at = Vec2::new(-30.0, 40.0);
+
+        let train = place_train(12, driver_at, &[]);
+
+        let driver = Placement {
+            teeth: 12,
+            at: driver_at,
+            angle: 0.0,
+        };
+        assert_eq!(train, vec![driver]);
+    }
+
+    /// Teeth count anticlockwise, so the gap clockwise after tooth n is half a tooth back
+    /// from it. The second gear sits out along that gap, with its tooth 0 in it.
+    #[test]
+    fn second_gear_goes_into_the_gap_clockwise_after_tooth_n() {
+        let driver_at = Vec2::new(100.0, -50.0);
+
+        // first and last tooth, and two in between
+        for after_tooth in [0, 1, 5, 11] {
+            let train = place_train(
+                12,
+                driver_at,
+                &[Link {
+                    teeth: 8,
+                    after_tooth,
+                }],
+            );
+            assert_eq!(train.len(), 2, "the driver and one gear");
+            let follower = train[1];
+
+            let single_tooth_angle_driver = TAU / 12.0;
+            // tooth n of the driver, whose tooth 0 is at 0 rad
+            let tooth_n_angle = after_tooth as f32 * single_tooth_angle_driver;
+            // the gap clockwise after tooth n
+            let gap_angle = tooth_n_angle - 0.5 * single_tooth_angle_driver;
+            let driver_to_follower = Vec2::from_angle(gap_angle) * meshing_distance(12, 8);
+            let expected_at = driver_at + driver_to_follower;
+            // the follower's tooth 0 points back along the gap, at the driver
+            let expected_angle = gap_angle + PI;
+
+            let what = format!("after tooth {after_tooth}");
+            assert_eq!(follower.teeth, 8, "{what}: teeth");
+            assert_same_point(follower.at, expected_at, &what);
+            assert_same_direction(follower.angle, expected_angle, &what);
+            assert_meshed(driver_at, 0.0, 12, follower.at, follower.angle, 8);
+        }
+    }
+
+    /// Each link is relative to the gear before it, so a wrong angle on one gear moves
+    /// every gear after it.
+    #[test]
+    fn every_gear_in_a_chain_goes_into_the_gap_after_its_link_tooth() {
+        let links = [
+            Link {
+                teeth: 8,
+                after_tooth: 3,
+            },
+            Link {
+                teeth: 10,
+                after_tooth: 0,
+            },
+            Link {
+                teeth: 6,
+                after_tooth: 7,
+            },
+        ];
+
+        let train = place_train(12, Vec2::ZERO, &links);
+        assert_eq!(train.len(), 4, "the driver and one gear per link");
+
+        for (k, link) in links.iter().enumerate() {
+            let (gear, next) = (train[k], train[k + 1]);
+            let what = format!("gear {} on gear {k}", k + 1);
+            assert_eq!(next.teeth, link.teeth, "{what}: teeth");
+
+            let distance = gear.at.distance(next.at);
+            let expected_distance = meshing_distance(gear.teeth, next.teeth);
+            assert!(
+                (distance - expected_distance).abs() < 1e-3,
+                "{what}: {distance} px apart, expected {expected_distance}"
+            );
+
+            // gear k+1 sits out along the gap clockwise after tooth n of gear k
+            let single_tooth_angle = TAU / gear.teeth as f32;
+            let tooth_n_angle = gear.angle + link.after_tooth as f32 * single_tooth_angle;
+            let gap_angle = tooth_n_angle - 0.5 * single_tooth_angle;
+            let gear_to_next = (next.at - gear.at).to_angle();
+            assert_same_direction(gear_to_next, gap_angle, &format!("{what}: direction"));
+
+            // and its tooth 0 points back at gear k
+            let next_to_gear = (gear.at - next.at).to_angle();
+            assert_same_direction(next.angle, next_to_gear, &format!("{what}: tooth 0"));
+
+            assert_meshed(
+                gear.at, gear.angle, gear.teeth, next.at, next.angle, next.teeth,
+            );
         }
     }
 

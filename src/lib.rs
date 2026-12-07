@@ -1,7 +1,7 @@
 use bevy::{asset::AssetMetaCheck, prelude::*};
 
 use crate::graphics::{
-    gear::{Gear, meshing_distance},
+    gear::{Gear, Link, Placement, meshed_angle, place_train},
     soot::SootBall,
 };
 
@@ -79,12 +79,14 @@ const PALETTE: [Color; 6] = [
 
 /// One gear for the debug scenes. A non-zero `velocity` makes it a driver (slate blue);
 /// everything else is a follower (olive).
-fn example_gear(teeth: u8, at: Vec2, velocity: f32) -> impl Scene {
+fn example_gear(gear: Placement, velocity: f32) -> impl Scene {
     let (body, hub) = if velocity != 0.0 {
         (PALETTE[2], PALETTE[0])
     } else {
         (PALETTE[1], PALETTE[4])
     };
+    // `bsn!` props take plain variables, not field paths
+    let Placement { teeth, at, angle } = gear;
 
     bsn! {
         @Gear {
@@ -92,8 +94,38 @@ fn example_gear(teeth: u8, at: Vec2, velocity: f32) -> impl Scene {
             @body_color: body,
             @hub_color: hub,
             @angular_velocity: velocity,
+            @angle: angle,
         }
         Transform::from_xyz(at.x, at.y, 0.0)
+    }
+}
+
+/// A chain from `place_train`, as (gear, velocity): the first gear turns at `velocity`,
+/// and the rest follow.
+fn example_train(
+    driver_teeth: u8,
+    driver_at: Vec2,
+    velocity: f32,
+    links: &[Link],
+) -> Vec<(Placement, f32)> {
+    place_train(driver_teeth, driver_at, links)
+        .into_iter()
+        .enumerate()
+        .map(|(i, gear)| (gear, if i == 0 { velocity } else { 0.0 }))
+        .collect()
+}
+
+/// Spawns gears as the children of one parent, so a layout is one scene.
+fn example_scene(gears: Vec<(Placement, f32)>) -> impl Scene {
+    let gears: Vec<_> = gears
+        .into_iter()
+        .map(|(gear, velocity)| example_gear(gear, velocity))
+        .collect();
+
+    bsn! {
+        Transform
+        Visibility
+        Children [ {gears} ]
     }
 }
 
@@ -101,73 +133,149 @@ fn example_gear(teeth: u8, at: Vec2, velocity: f32) -> impl Scene {
 /// With 12 teeth on the driver and 8 on the last gear, the end turns at -1.5x.
 #[expect(dead_code, reason = "kept to switch back to")]
 fn long_chain() -> impl Scene {
-    const TEETH: [u8; 10] = [12, 6, 10, 8, 6, 12, 8, 10, 6, 8];
+    // Each link alternates about 30° up and 30° down, so that gears two steps apart never touch.
+    let links = [
+        Link {
+            teeth: 6,
+            after_tooth: 1,
+        },
+        Link {
+            teeth: 10,
+            after_tooth: 3,
+        },
+        Link {
+            teeth: 8,
+            after_tooth: 7,
+        },
+        Link {
+            teeth: 6,
+            after_tooth: 3,
+        },
+        Link {
+            teeth: 12,
+            after_tooth: 4,
+        },
+        Link {
+            teeth: 8,
+            after_tooth: 5,
+        },
+        Link {
+            teeth: 10,
+            after_tooth: 6,
+        },
+        Link {
+            teeth: 6,
+            after_tooth: 4,
+        },
+        Link {
+            teeth: 8,
+            after_tooth: 5,
+        },
+    ];
 
-    let mut at = Vec2::new(-1440.0, -100.0);
-    let mut gears = vec![example_gear(TEETH[0], at, 1.0)];
-    for (i, pair) in TEETH.windows(2).enumerate() {
-        // Alternate up and down by 30°, so that gears two steps apart never touch.
-        let direction = if i % 2 == 0 { 30f32 } else { -30f32 };
-        at += Vec2::from_angle(direction.to_radians()) * meshing_distance(pair[0], pair[1]);
-        gears.push(example_gear(pair[1], at, 0.0));
-    }
-
-    bsn! {
-        Transform
-        Visibility
-        Children [ {gears} ]
-    }
+    example_scene(example_train(12, Vec2::new(-1440.0, -100.0), 1.0, &links))
 }
 
 /// Debug layout: three scenes on the top row, two on the bottom row.
 fn examples_testing() -> impl Scene {
-    let md = meshing_distance;
     let mut gears = Vec::new();
 
     // 1. Pair: 12 drives 6, so the follower turns twice as fast, the other way.
     let o = Vec2::new(-1300.0, 500.0);
-    gears.push(example_gear(12, o - Vec2::X * md(12, 6) / 2.0, 1.0));
-    gears.push(example_gear(6, o + Vec2::X * md(12, 6) / 2.0, 0.0));
+    gears.extend(example_train(
+        12,
+        o - Vec2::X * 200.0,
+        1.0,
+        &[Link {
+            teeth: 6,
+            after_tooth: 0,
+        }],
+    ));
 
     // 2. Chain through an idler, with a clockwise driver: the last gear matches the driver exactly.
     let o = Vec2::new(0.0, 500.0);
-    gears.push(example_gear(10, o - Vec2::X * md(10, 6), -1.0));
-    gears.push(example_gear(6, o, 0.0));
-    gears.push(example_gear(10, o + Vec2::X * md(10, 6), 0.0));
+    gears.extend(example_train(
+        10,
+        o - Vec2::X * 350.0,
+        -1.0,
+        &[
+            Link {
+                teeth: 6,
+                after_tooth: 0,
+            },
+            Link {
+                teeth: 10,
+                after_tooth: 4,
+            },
+        ],
+    ));
 
     // 3. Branch at odd angles: tests the phase snap off the horizontal.
+    //    A branch is a second chain from the same driver; skip that driver the second time.
     let driver = Vec2::new(1150.0, 500.0);
-    gears.push(example_gear(12, driver, 1.0));
-    gears.push(example_gear(
-        8,
-        driver + Vec2::from_angle(45f32.to_radians()) * md(12, 8),
-        0.0,
+    gears.extend(example_train(
+        12,
+        driver,
+        1.0,
+        &[Link {
+            teeth: 8,
+            after_tooth: 2,
+        }],
     ));
-    gears.push(example_gear(
-        6,
-        driver + Vec2::from_angle(-60f32.to_radians()) * md(12, 6),
-        0.0,
-    ));
+    gears.extend(
+        example_train(
+            12,
+            driver,
+            1.0,
+            &[Link {
+                teeth: 6,
+                after_tooth: 10,
+            }],
+        )
+        .into_iter()
+        .skip(1),
+    );
 
     // 4. Unlinked: a near miss (40 px too far, must stay still) and a lone gear far away.
     let o = Vec2::new(-650.0, -500.0);
-    let driver = o - Vec2::X * 400.0;
-    gears.push(example_gear(8, driver, 1.0));
-    gears.push(example_gear(8, driver + Vec2::X * (md(8, 8) + 40.0), 0.0));
-    gears.push(example_gear(6, o + Vec2::X * 450.0, 0.0));
+    let mut near_miss = example_train(
+        8,
+        o - Vec2::X * 400.0,
+        1.0,
+        &[Link {
+            teeth: 8,
+            after_tooth: 0,
+        }],
+    );
+    let driver_at = near_miss[0].0.at;
+    let follower = &mut near_miss[1].0;
+    let driver_to_follower = (follower.at - driver_at).normalize();
+    follower.at += driver_to_follower * 40.0;
+    gears.extend(near_miss);
+    gears.extend(example_train(6, o + Vec2::X * 450.0, 0.0, &[]));
 
-    // 5. Odd loop: three gears that all mesh can never turn. The train jams, so all three
-    //    stay still, the driver too. They keep their spawn angles, so the teeth overlap.
-    let o = Vec2::new(650.0, -500.0);
-    let r = md(8, 8) / 3f32.sqrt();
-    for k in 0..3 {
-        let at = o + Vec2::from_angle((90.0 + 120.0 * k as f32).to_radians()) * r;
-        gears.push(example_gear(8, at, if k == 0 { 1.0 } else { 0.0 }));
-    }
+    // 5. Odd loop: three gears that all mesh can never turn, so the train jams and nothing
+    //    turns, the driver too. The chain lines up driver -> b, and c on the third corner
+    //    lines up with b; the closing mesh c -> driver cannot also line up.
+    let mut odd_loop = example_train(
+        8,
+        Vec2::new(650.0, -500.0),
+        1.0,
+        &[Link {
+            teeth: 8,
+            after_tooth: 0,
+        }],
+    );
+    let (driver, b) = (odd_loop[0].0, odd_loop[1].0);
+    let driver_to_b = b.at - driver.at;
+    let c_at = driver.at + Vec2::from_angle(60f32.to_radians()).rotate(driver_to_b);
+    let c = Placement {
+        teeth: 8,
+        at: c_at,
+        angle: meshed_angle(b.at, b.angle, b.teeth, c_at, 8),
+    };
+    odd_loop.push((c, 0.0));
+    gears.extend(odd_loop);
 
-    bsn! {
-        Transform
-        Visibility
-        Children [ {gears} ]
-    }
+    example_scene(gears)
 }

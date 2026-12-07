@@ -8,6 +8,7 @@ edition = "2024"
 # Use only features needed for a 2D game to improve compile time and size
 bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio"] }
 rand = "0.9"
+petgraph = { version = "0.8", default-features = false, features = ["std", "graphmap"] }
 # Compile out low-severity logs to improve performance.
 # Remove these features if you want to profile your game with tracy.
 # (see <https://github.com/bevyengine/bevy/blob/main/docs/profiling.md#tracy-profiler>)
@@ -15,6 +16,7 @@ tracing = { version = "0.1", features = [
     "max_level_debug",
     "release_max_level_warn",
 ] }
+avian2d = "0.8.0"
 
 [target.wasm32-unknown-unknown.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }

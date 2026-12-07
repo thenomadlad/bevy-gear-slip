@@ -9,7 +9,7 @@ use avian2d::{
 use bevy::{platform::collections::HashMap, prelude::*};
 use petgraph::{algo::tarjan_scc, graphmap::UnGraphMap};
 
-use crate::graphics::gear::{Gear, Rotor, TOOTH_REACH, meshed_angle};
+use crate::graphics::gear::{Gear, LockedTo, Rotor, TOOTH_REACH, meshed_angle};
 
 const GEAR_MESHING_TOLERANCE: f32 = 0.1;
 
@@ -18,13 +18,22 @@ pub(crate) struct Driver {
     pub omega: f32,
 }
 
-/// Every rotor is a node, and every meshed pair is an edge.
+/// How two rotors in the graph are joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coupling {
+    /// Teeth on one layer: the other way, at the same tooth rate.
+    Mesh,
+    /// One rotor is locked to the other: the same speed and direction, no teeth involved.
+    Lock,
+}
+
+/// Every rotor is a node, and every mesh or lock between two rotors is an edge.
 #[derive(Resource, Default, Deref, DerefMut)]
-struct RotorGraph(UnGraphMap<Entity, ()>);
+struct RotorGraph(UnGraphMap<Entity, Coupling>);
 
 impl RotorGraph {
-    /// The groups of rotors that are connected through meshes, one list of rotors per group.
-    /// A rotor that meshes with nothing is a group of its own.
+    /// The groups of rotors that are connected through meshes and locks, one list of rotors
+    /// per group. A rotor that is joined to nothing is a group of its own.
     fn partitions(&self) -> Vec<Vec<Entity>> {
         // In an undirected graph, the strongly connected components are the connected components.
         tarjan_scc(&self.0)
@@ -38,6 +47,8 @@ pub(super) fn plugin(app: &mut App) {
     app.init_resource::<RotorGraph>()
         .init_resource::<GraphDirty>()
         .add_observer(detect_gear_delete)
+        .add_observer(detect_lock_added)
+        .add_observer(detect_lock_removed)
         .add_systems(
             FixedPostUpdate,
             (
@@ -59,6 +70,16 @@ fn detect_gear_delete(_: On<Remove<Rotor>>, mut dirty: ResMut<GraphDirty>) {
     dirty.0 = true;
 }
 
+/// Also fires when a lock moves to another rotor: inserting over the old lock replaces it.
+fn detect_lock_added(_: On<Insert<LockedTo>>, mut dirty: ResMut<GraphDirty>) {
+    dirty.0 = true;
+}
+
+/// Also fires when a leader is despawned: bevy removes the lock from each of its followers.
+fn detect_lock_removed(_: On<Remove<LockedTo>>, mut dirty: ResMut<GraphDirty>) {
+    dirty.0 = true;
+}
+
 fn detect_gear_change(mut dirty: ResMut<GraphDirty>) {
     dirty.0 = true;
 }
@@ -68,23 +89,33 @@ fn mark_graph_clean(mut dirty: ResMut<GraphDirty>) {
 }
 
 fn rebuild_rotor_graph(
-    rotors: Query<(Entity, &Position, &Collider, &CollidingEntities)>,
+    rotors: Query<(
+        Entity,
+        &Position,
+        &Collider,
+        &CollidingEntities,
+        Option<&LockedTo>,
+    )>,
     mut graph: ResMut<RotorGraph>,
 ) {
     graph.clear();
 
-    for (a, pos_a, collider_a, touching_a) in &rotors {
+    for (a, pos_a, collider_a, touching_a, locked_to) in &rotors {
         graph.add_node(a);
 
         for &b in touching_a.iter() {
-            let Ok((_, pos_b, collider_b, _)) = rotors.get(b) else {
+            let Ok((_, pos_b, collider_b, _, _)) = rotors.get(b) else {
                 continue;
             };
 
             // undirected: (a, b) and (b, a) are one edge
             if is_meshed(pos_a.0, collider_a, pos_b.0, collider_b) {
-                graph.add_edge(a, b, ());
+                graph.add_edge(a, b, Coupling::Mesh);
             }
+        }
+
+        if let Some(&LockedTo(leader)) = locked_to {
+            graph.add_edge(a, leader, Coupling::Lock);
         }
     }
 }
@@ -164,11 +195,11 @@ fn update_velocities(
 }
 
 /// Speeds and snap angles for one train, by a walk out from each of its drivers.
-/// `None` if two paths disagree on a gear's speed: the train jams.
+/// `None` if two paths disagree on a rotor's speed: the train jams.
 fn solve_partition(
     partition: &[Entity],
     rotors: &HashMap<Entity, RotorState>,
-    graph: &UnGraphMap<Entity, ()>,
+    graph: &UnGraphMap<Entity, Coupling>,
 ) -> Option<HashMap<Entity, RotorPatch>> {
     let mut patches = HashMap::<Entity, RotorPatch>::default();
 
@@ -187,44 +218,46 @@ fn solve_partition(
             },
         );
 
-        // teeth that pass the contact point per second: the same on both gears of a mesh
-        let single_tooth_angle_driver = TAU / driver.teeth as f32;
-        let driver_tooth_rate = driver_omega / single_tooth_angle_driver;
+        // each entry: a rotor, its state after this solve, its speed, and how far this solve
+        // turns it (a driver never snaps, so it does not turn)
+        let mut stack = vec![(driver_entity, *driver, driver_omega, 0.0)];
 
-        let mut stack = vec![(driver_entity, *driver, driver_tooth_rate)];
-
-        while let Some((current, current_state, current_tooth_rate)) = stack.pop() {
-            for next in graph.neighbors(current) {
+        while let Some((current, current_state, current_omega, current_turn)) = stack.pop() {
+            for (_, next, &coupling) in graph.edges(current) {
                 let Some(&next_state) = rotors.get(&next) else {
                     continue;
                 };
-                // Another driver: let it be
-                if next_state.driver_omega.is_some() {
-                    continue;
-                }
+                let next_omega = match coupling {
+                    Coupling::Mesh => {
+                        meshed_omega(current_omega, current_state.teeth, next_state.teeth)
+                    }
+                    Coupling::Lock => current_omega,
+                };
 
-                // meshed gears turn opposite ways at the same tooth rate
-                let next_tooth_rate = -current_tooth_rate;
-                let single_tooth_angle_next = TAU / next_state.teeth as f32;
-                let next_omega = next_tooth_rate * single_tooth_angle_next;
-
-                // Seen already: two paths that disagree jam the whole train. An exact `!=` is
-                // safe: every path gives ±driver_tooth_rate exactly (negation does not round),
-                // and then the same multiplication for the same gear.
-                if let Some(seen) = patches.get(&next) {
-                    if seen.omega != next_omega {
+                // Another driver keeps its own speed. Through a mesh, let it be; through a
+                // lock, it must turn at this speed too, or the train jams.
+                if let Some(other_driver_omega) = next_state.driver_omega {
+                    if coupling == Coupling::Lock && !same_speed(other_driver_omega, next_omega) {
                         return None;
                     }
                     continue;
                 }
 
-                let next_angle = meshed_angle(
-                    current_state.pos,
-                    current_state.angle,
-                    current_state.teeth,
-                    next_state.pos,
-                    next_state.teeth,
-                );
+                // Seen already: two paths that disagree jam the whole train.
+                if let Some(seen) = patches.get(&next) {
+                    if !same_speed(seen.omega, next_omega) {
+                        return None;
+                    }
+                    continue;
+                }
+
+                let next_angle = match coupling {
+                    // teeth on one layer: snap into mesh, by the smallest turn
+                    Coupling::Mesh => nearest_meshed_angle(current_state, next_state),
+                    // a lock is rigid: the locked rotor turns as far as its partner did
+                    Coupling::Lock => next_state.angle + current_turn,
+                };
+                let next_turn = next_angle - next_state.angle;
                 patches.insert(
                     next,
                     RotorPatch {
@@ -233,17 +266,54 @@ fn solve_partition(
                     },
                 );
 
-                // the next gear walks on from its snapped angle, not its old one
-                let snapped_next_state = RotorState {
+                // the next rotor walks on from its new angle, not its old one
+                let turned_next_state = RotorState {
                     angle: next_angle,
                     ..next_state
                 };
-                stack.push((next, snapped_next_state, next_tooth_rate));
+                stack.push((next, turned_next_state, next_omega, next_turn));
             }
         }
     }
 
     Some(patches)
+}
+
+/// The speed of a rotor meshed with one that turns at `current_omega`.
+fn meshed_omega(current_omega: f32, current_teeth: u8, next_teeth: u8) -> f32 {
+    // teeth that pass the contact point per second: the same on both rotors of a mesh
+    let single_tooth_angle_current = TAU / current_teeth as f32;
+    let current_tooth_rate = current_omega / single_tooth_angle_current;
+    // meshed rotors turn opposite ways at the same tooth rate
+    let next_tooth_rate = -current_tooth_rate;
+    let single_tooth_angle_next = TAU / next_teeth as f32;
+    next_tooth_rate * single_tooth_angle_next
+}
+
+/// The meshed angle closest to where the next rotor is now. A whole tooth of turn looks the
+/// same, so this is the smallest turn that meshes, and rotors locked to it move the least.
+fn nearest_meshed_angle(current: RotorState, next: RotorState) -> f32 {
+    let meshed = meshed_angle(
+        current.pos,
+        current.angle,
+        current.teeth,
+        next.pos,
+        next.teeth,
+    );
+    let single_tooth_angle_next = TAU / next.teeth as f32;
+
+    let turn_to_meshed = meshed - next.angle;
+    let whole_teeth = (turn_to_meshed / single_tooth_angle_next).round();
+    let smallest_turn = turn_to_meshed - whole_teeth * single_tooth_angle_next;
+
+    next.angle + smallest_turn
+}
+
+/// Two speeds agree if they differ by rounding only. Locks multiply and divide by different
+/// tooth angles on different paths, so two paths can round differently.
+fn same_speed(a: f32, b: f32) -> bool {
+    let scale = a.abs().max(b.abs()).max(1.0);
+    (a - b).abs() <= 1e-4 * scale
 }
 
 #[cfg(test)]
@@ -256,8 +326,10 @@ mod tests {
     };
 
     use crate::graphics::gear::{
-        meshing_distance, outer_radius,
-        test_support::{self, assert_meshed, rotor_of},
+        LockedTo, RotorProps, meshing_distance, outer_radius,
+        test_support::{
+            self, assert_meshed, assert_same_direction, rotor_of, rotor_props, rotors_of,
+        },
     };
 
     use super::*;
@@ -489,6 +561,120 @@ mod tests {
         expected.iter_mut().for_each(|part| part.sort());
         expected.sort();
         assert_eq!(parts, expected);
+    }
+
+    // --- locks in the graph (no avian, no scene) ---
+
+    /// Only this module's plugin: its resources and observers. No avian, and no schedule
+    /// runs, which is enough to see what marks the graph dirty.
+    fn plugin_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(plugin);
+        app
+    }
+
+    /// Reads the dirty flag and clears it, so the next step starts clean.
+    fn take_dirty(world: &mut World) -> bool {
+        std::mem::take(&mut world.resource_mut::<GraphDirty>().0)
+    }
+
+    /// A lock couples two rotors on one axle with no teeth: the rebuild links them with a
+    /// `Lock` edge, beside the `Mesh` edges it finds from the colliders.
+    #[test]
+    fn rebuild_adds_a_lock_edge_for_each_locked_rotor() {
+        let mut world = graph_world();
+        let small = spawn_rotor(&mut world, 8, Vec2::ZERO);
+        let large = spawn_rotor(&mut world, 16, Vec2::ZERO);
+        let meshed_with_small = spawn_rotor(&mut world, 12, Vec2::X * meshing_distance(8, 12));
+        world.entity_mut(large).insert(LockedTo(small));
+
+        rebuild(&mut world);
+
+        let graph = world.resource::<RotorGraph>();
+        assert_eq!(
+            graph.edge_weight(small, large),
+            Some(&Coupling::Lock),
+            "small and large are locked"
+        );
+        assert_eq!(
+            graph.edge_weight(small, meshed_with_small),
+            Some(&Coupling::Mesh),
+            "small and the other gear mesh"
+        );
+        assert_eq!(graph.edge_count(), 2, "one lock and one mesh, nothing else");
+    }
+
+    #[test]
+    fn rebuild_drops_a_lock_edge_once_the_lock_is_removed() {
+        let mut world = graph_world();
+        let small = spawn_rotor(&mut world, 8, Vec2::ZERO);
+        let large = spawn_rotor(&mut world, 16, Vec2::ZERO);
+        world.entity_mut(large).insert(LockedTo(small));
+        rebuild(&mut world);
+        assert_eq!(
+            world.resource::<RotorGraph>().edge_weight(small, large),
+            Some(&Coupling::Lock),
+            "precondition: locked"
+        );
+
+        world.entity_mut(large).remove::<LockedTo>();
+        rebuild(&mut world);
+
+        assert_eq!(
+            world.resource::<RotorGraph>().edge_weight(small, large),
+            None
+        );
+    }
+
+    #[test]
+    fn rebuild_follows_a_lock_moved_to_another_rotor() {
+        let mut world = graph_world();
+        let a = spawn_rotor(&mut world, 8, Vec2::ZERO);
+        let b = spawn_rotor(&mut world, 10, Vec2::ZERO);
+        let c = spawn_rotor(&mut world, 16, Vec2::ZERO);
+        world.entity_mut(c).insert(LockedTo(a));
+        rebuild(&mut world);
+
+        // inserting over the old lock replaces it
+        world.entity_mut(c).insert(LockedTo(b));
+        rebuild(&mut world);
+
+        let graph = world.resource::<RotorGraph>();
+        assert_eq!(
+            graph.edge_weight(b, c),
+            Some(&Coupling::Lock),
+            "c is locked to b"
+        );
+        assert_eq!(graph.edge_weight(a, c), None, "c is no longer locked to a");
+    }
+
+    /// Locks are an input of the graph, like gear positions: every change to one must mark
+    /// the graph dirty, or the solver keeps turning the rotors by the old locks.
+    #[test]
+    fn every_lock_change_marks_the_graph_dirty() {
+        let mut app = plugin_app();
+        let world = app.world_mut();
+        let a = spawn_rotor(world, 8, Vec2::ZERO);
+        let b = spawn_rotor(world, 10, Vec2::ZERO);
+        let c = spawn_rotor(world, 16, Vec2::ZERO);
+        take_dirty(world);
+
+        world.entity_mut(c).insert(LockedTo(a));
+        assert!(take_dirty(world), "lock: insert marks the graph dirty");
+
+        world.entity_mut(c).insert(LockedTo(b));
+        assert!(take_dirty(world), "re-lock: replace marks the graph dirty");
+
+        world.entity_mut(c).remove::<LockedTo>();
+        assert!(take_dirty(world), "unlock: remove marks the graph dirty");
+
+        world.entity_mut(c).insert(LockedTo(a));
+        take_dirty(world);
+        world.despawn(a);
+        assert!(
+            take_dirty(world),
+            "despawn of a leader marks the graph dirty"
+        );
     }
 
     // --- behavior, on real gears with avian ---
@@ -807,6 +993,420 @@ mod tests {
                 &format!("mesh {i}->{j} tooth rate (teeth/s)"),
             );
         }
+    }
+
+    // --- several rotors on one gear ---
+
+    /// Spawns one gear at `at` with `rotors` on its axle, and returns the rotors in the order
+    /// given.
+    fn spawn_rotors(app: &mut App, at: Vec2, rotors: Vec<RotorProps>) -> Vec<Entity> {
+        let world = app.world_mut();
+        let gear = test_support::spawn_gear_with_rotors(world, at, rotors);
+        rotors_of(world, gear)
+    }
+
+    /// The layer-1 rotor is locked to the layer-0 rotor, so the two are one compound gear:
+    /// a driver turns small on layer 0, large turns with it, the same speed and direction,
+    /// and large drives a gear of its own on layer 1.
+    ///
+    ///     driver (12) ─layer 0─ [small (8) ═locked═ large (16)] ─layer 1─ follower (6)
+    #[test]
+    fn locked_rotors_on_one_gear_turn_in_lock_step() {
+        let mut app = game_app();
+        let gear_at = Vec2::ZERO;
+
+        let rotors = spawn_rotors(
+            &mut app,
+            gear_at,
+            vec![
+                rotor_props(0, 8),
+                RotorProps {
+                    locked_to: Some(0),
+                    ..rotor_props(1, 16)
+                },
+            ],
+        );
+        let [small, large] = rotors[..] else {
+            panic!("expected 2 rotors on the gear, got {}", rotors.len());
+        };
+        spawn_gear(
+            &mut app,
+            12,
+            gear_at - Vec2::X * meshing_distance(12, 8),
+            1.0,
+        );
+        let follower_at = gear_at + Vec2::X * meshing_distance(16, 6);
+        let [follower] = spawn_rotors(&mut app, follower_at, vec![rotor_props(1, 6)])[..] else {
+            panic!("expected 1 rotor");
+        };
+
+        settle(&mut app);
+
+        // small meshes with the driver: the other way, at the tooth ratio
+        let small_omega = -1.0 * 12.0 / 8.0;
+        assert_close(omega(app.world(), small), small_omega, "small ω");
+        // large is locked to small: the same speed, the same direction
+        assert_close(
+            omega(app.world(), large),
+            small_omega,
+            "large ω, locked to small",
+        );
+        // the follower meshes with large: the other way, at large's tooth ratio
+        let follower_omega = -small_omega * 16.0 / 6.0;
+        assert_close(
+            omega(app.world(), follower),
+            follower_omega,
+            "follower of large ω",
+        );
+    }
+
+    /// Rotors with no lock only share the axle: each turns on its own. Two drivers in
+    /// opposite directions on one gear do not jam, and each drives its own follower.
+    ///
+    ///     follower (6) ─layer 0─ [a (12), ω = +1 | b (8), ω = −1] ─layer 1─ follower (10)
+    #[test]
+    fn free_rotors_on_one_gear_turn_independently() {
+        let mut app = game_app();
+        let gear_at = Vec2::ZERO;
+
+        let rotors = spawn_rotors(
+            &mut app,
+            gear_at,
+            vec![
+                RotorProps {
+                    angular_velocity: 1.0,
+                    ..rotor_props(0, 12)
+                },
+                RotorProps {
+                    angular_velocity: -1.0,
+                    ..rotor_props(1, 8)
+                },
+            ],
+        );
+        let [a, b] = rotors[..] else {
+            panic!("expected 2 rotors on the gear, got {}", rotors.len());
+        };
+        let follower_of_a = spawn_gear(
+            &mut app,
+            6,
+            gear_at - Vec2::X * meshing_distance(12, 6),
+            0.0,
+        );
+        let follower_of_b_at = gear_at + Vec2::X * meshing_distance(8, 10);
+        let [follower_of_b] =
+            spawn_rotors(&mut app, follower_of_b_at, vec![rotor_props(1, 10)])[..]
+        else {
+            panic!("expected 1 rotor");
+        };
+
+        settle(&mut app);
+
+        assert_close(omega(app.world(), a), 1.0, "rotor a ω, a driver");
+        assert_close(
+            omega(app.world(), b),
+            -1.0,
+            "rotor b ω, a driver the other way",
+        );
+        assert_close(
+            omega(app.world(), follower_of_a),
+            -1.0 * 12.0 / 6.0,
+            "follower of a ω",
+        );
+        assert_close(
+            omega(app.world(), follower_of_b),
+            1.0 * 8.0 / 10.0,
+            "follower of b ω",
+        );
+    }
+
+    /// Teeth mesh only on one layer: a layer-1 gear at exactly the meshing distance from a
+    /// layer-0 driver touches no teeth, so it does not turn.
+    #[test]
+    fn gears_on_different_layers_do_not_mesh() {
+        let mut app = game_app();
+        spawn_gear(&mut app, 12, Vec2::ZERO, 1.0);
+        let other_at = Vec2::X * meshing_distance(12, 8);
+        let [other] = spawn_rotors(&mut app, other_at, vec![rotor_props(1, 8)])[..] else {
+            panic!("expected 1 rotor");
+        };
+
+        settle(&mut app);
+
+        assert_eq!(
+            app.world().resource::<RotorGraph>().edge_count(),
+            0,
+            "no mesh between layer 0 and layer 1"
+        );
+        assert_eq!(
+            omega(app.world(), other),
+            0.0,
+            "the layer-1 gear stands still"
+        );
+    }
+
+    /// A locked driver keeps its own ω. Two drivers locked together that disagree would
+    /// have to turn at two speeds at once, so they jam: both stop.
+    #[test]
+    fn locked_drivers_with_different_speeds_jam() {
+        let mut app = game_app();
+
+        let rotors = spawn_rotors(
+            &mut app,
+            Vec2::ZERO,
+            vec![
+                RotorProps {
+                    angular_velocity: 1.0,
+                    ..rotor_props(0, 12)
+                },
+                RotorProps {
+                    angular_velocity: -1.0,
+                    locked_to: Some(0),
+                    ..rotor_props(1, 8)
+                },
+            ],
+        );
+        let [leader, follower] = rotors[..] else {
+            panic!("expected 2 rotors on the gear, got {}", rotors.len());
+        };
+
+        settle(&mut app);
+
+        assert_eq!(
+            omega(app.world(), leader),
+            0.0,
+            "the layer-0 driver is jammed"
+        );
+        assert_eq!(
+            omega(app.world(), follower),
+            0.0,
+            "the layer-1 driver is jammed"
+        );
+    }
+
+    /// A lock is a relationship you can add and remove while the game runs. Without it, large
+    /// is free and nothing drives it; with it, large turns with small; without it again,
+    /// large stops.
+    ///
+    ///     driver (12) ─layer 0─ [small (8) ┄lock?┄ large (16)] ─layer 1─ follower (6)
+    #[test]
+    fn a_lock_added_and_removed_at_runtime_changes_who_turns() {
+        let mut app = game_app();
+        let gear_at = Vec2::ZERO;
+
+        let rotors = spawn_rotors(
+            &mut app,
+            gear_at,
+            vec![rotor_props(0, 8), rotor_props(1, 16)],
+        );
+        let [small, large] = rotors[..] else {
+            panic!("expected 2 rotors on the gear, got {}", rotors.len());
+        };
+        spawn_gear(
+            &mut app,
+            12,
+            gear_at - Vec2::X * meshing_distance(12, 8),
+            1.0,
+        );
+        let follower_at = gear_at + Vec2::X * meshing_distance(16, 6);
+        let [follower] = spawn_rotors(&mut app, follower_at, vec![rotor_props(1, 6)])[..] else {
+            panic!("expected 1 rotor");
+        };
+        let small_omega = -1.0 * 12.0 / 8.0;
+        let follower_omega = -small_omega * 16.0 / 6.0;
+
+        settle(&mut app);
+        assert_close(omega(app.world(), small), small_omega, "small ω");
+        assert_eq!(omega(app.world(), large), 0.0, "large ω before the lock");
+        assert_eq!(
+            omega(app.world(), follower),
+            0.0,
+            "follower ω before the lock"
+        );
+
+        app.world_mut().entity_mut(large).insert(LockedTo(small));
+        settle(&mut app);
+        assert_close(
+            omega(app.world(), large),
+            small_omega,
+            "large ω with the lock",
+        );
+        assert_close(
+            omega(app.world(), follower),
+            follower_omega,
+            "follower ω with the lock",
+        );
+
+        app.world_mut().entity_mut(large).remove::<LockedTo>();
+        settle(&mut app);
+        assert_eq!(omega(app.world(), large), 0.0, "large ω after the unlock");
+        assert_eq!(
+            omega(app.world(), follower),
+            0.0,
+            "follower ω after the unlock"
+        );
+    }
+
+    /// Moving a lock to another rotor while the game runs makes the rotor follow its new
+    /// leader. Each leader has its own driver on its own layer, so they turn at different
+    /// speeds.
+    ///
+    ///     driver (12, ω 1) ─layer 0─ [a (8)]
+    ///                                [b (10)] ─layer 1─ driver (10, ω 2)
+    ///                                [c (16)]  locked to a, then to b
+    #[test]
+    fn a_lock_moved_to_another_rotor_follows_the_new_leader() {
+        let mut app = game_app();
+        let gear_at = Vec2::ZERO;
+
+        let rotors = spawn_rotors(
+            &mut app,
+            gear_at,
+            vec![
+                rotor_props(0, 8),
+                rotor_props(1, 10),
+                RotorProps {
+                    locked_to: Some(0),
+                    ..rotor_props(2, 16)
+                },
+            ],
+        );
+        let [a, b, c] = rotors[..] else {
+            panic!("expected 3 rotors on the gear, got {}", rotors.len());
+        };
+        spawn_gear(
+            &mut app,
+            12,
+            gear_at - Vec2::X * meshing_distance(12, 8),
+            1.0,
+        );
+        let driver_of_b = RotorProps {
+            angular_velocity: 2.0,
+            ..rotor_props(1, 10)
+        };
+        spawn_rotors(
+            &mut app,
+            gear_at + Vec2::X * meshing_distance(10, 10),
+            vec![driver_of_b],
+        );
+        let a_omega = -1.0 * 12.0 / 8.0;
+        let b_omega = -2.0 * 10.0 / 10.0;
+
+        settle(&mut app);
+        assert_close(omega(app.world(), c), a_omega, "c ω, locked to a");
+
+        app.world_mut().entity_mut(c).insert(LockedTo(b));
+        settle(&mut app);
+
+        assert_close(omega(app.world(), a), a_omega, "a ω does not change");
+        assert_close(omega(app.world(), c), b_omega, "c ω, now locked to b");
+    }
+
+    /// Locked rotors are rigid. When the driver snaps small into mesh, large turns by the
+    /// same amount, so it stays the same angle ahead of small as at spawn. Large's follower
+    /// then snaps to where large is now.
+    ///
+    ///     driver (12) ─layer 0─ [small (8) ═locked═ large (16), 0.3 rad ahead] ─layer 1─ follower (6)
+    #[test]
+    fn a_snap_turns_every_rotor_locked_to_the_snapped_one() {
+        let mut app = game_app();
+        let gear_at = Vec2::ZERO;
+        let driver_at = gear_at - Vec2::X * meshing_distance(12, 8);
+        let follower_at = gear_at + Vec2::X * meshing_distance(16, 6);
+        // small must snap to about 2.75 rad to mesh, far from its spawn angle of 0, so a
+        // large that does not turn with it would end up far from 0.3 rad ahead
+        let large_ahead_of_small = 0.3;
+
+        let driver = spawn_gear(&mut app, 12, driver_at, 1.0);
+        let rotors = spawn_rotors(
+            &mut app,
+            gear_at,
+            vec![
+                rotor_props(0, 8),
+                RotorProps {
+                    angle: large_ahead_of_small,
+                    locked_to: Some(0),
+                    ..rotor_props(1, 16)
+                },
+            ],
+        );
+        let [small, large] = rotors[..] else {
+            panic!("expected 2 rotors on the gear, got {}", rotors.len());
+        };
+        let [follower] = spawn_rotors(&mut app, follower_at, vec![rotor_props(1, 6)])[..] else {
+            panic!("expected 1 rotor");
+        };
+
+        settle(&mut app);
+
+        let world = app.world();
+        let small_angle = angle(world, small);
+        let large_angle = angle(world, large);
+        // small snapped into mesh with the driver
+        assert_meshed(driver_at, angle(world, driver), 12, gear_at, small_angle, 8);
+        // large turned with small, so it is still 0.3 rad ahead
+        assert_same_direction(
+            large_angle - small_angle,
+            large_ahead_of_small,
+            "large stays as far ahead of small as at spawn",
+        );
+        // the follower meshes with large where large is now
+        assert_meshed(
+            gear_at,
+            large_angle,
+            16,
+            follower_at,
+            angle(world, follower),
+            6,
+        );
+    }
+
+    /// A lock added while the game runs does not snap: locked rotors touch no teeth. It
+    /// freezes the angle between the two rotors, and from then on they turn as one.
+    #[test]
+    fn a_runtime_lock_keeps_the_angle_between_the_rotors() {
+        let mut app = game_app();
+        let gear_at = Vec2::ZERO;
+
+        let rotors = spawn_rotors(
+            &mut app,
+            gear_at,
+            vec![
+                rotor_props(0, 8),
+                RotorProps {
+                    angle: 0.3,
+                    ..rotor_props(1, 16)
+                },
+            ],
+        );
+        let [small, large] = rotors[..] else {
+            panic!("expected 2 rotors on the gear, got {}", rotors.len());
+        };
+        spawn_gear(
+            &mut app,
+            12,
+            gear_at - Vec2::X * meshing_distance(12, 8),
+            1.0,
+        );
+        settle(&mut app);
+
+        app.world_mut().entity_mut(large).insert(LockedTo(small));
+        settle(&mut app);
+        let angle_between_after_lock = angle(app.world(), large) - angle(app.world(), small);
+
+        // both keep turning, as one
+        settle(&mut app);
+        let angle_between_later = angle(app.world(), large) - angle(app.world(), small);
+
+        assert_close(
+            omega(app.world(), large),
+            omega(app.world(), small),
+            "large ω, locked to small",
+        );
+        assert_same_direction(
+            angle_between_later,
+            angle_between_after_lock,
+            "the angle between locked rotors does not change",
+        );
     }
 
     // --- plugin flow ---

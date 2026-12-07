@@ -2,6 +2,8 @@ use avian2d::{
     collision::collider::{Collider, CollidingEntities, Sensor},
     dynamics::rigid_body::{AngularVelocity, RigidBody},
 };
+use std::f32::consts::{PI, TAU};
+
 use bevy::prelude::*;
 
 use crate::physics::gear_train::Driver;
@@ -10,14 +12,17 @@ use crate::physics::gear_train::Driver;
 pub(crate) const TOOTH_PITCH: f32 = 125.6637;
 /// Side of the (square, for now) tooth: half the pitch, so teeth and gaps are equal.
 const TOOTH_SIZE: f32 = TOOTH_PITCH / 2.0;
+/// Each tooth is a square whose center lies on the circle's perimeter. Only half the length protrudes
 pub(crate) const TOOTH_REACH: f32 = TOOTH_SIZE / 2.0;
 const HUB_RATIO: f32 = 0.3;
 
 /// Center-to-center distance at which two gears' teeth interlock.
 pub(crate) fn meshing_distance(a_teeth: u8, b_teeth: u8) -> f32 {
-    body_radius(a_teeth) + body_radius(b_teeth) + TOOTH_SIZE / 2.0
+    body_radius(a_teeth) + body_radius(b_teeth) + TOOTH_REACH
 }
 
+/// The angle B must have so that it has a gap exactly where A has a tooth, at the point where
+/// the gears touch. This is `assert_meshed` (in `test_support`) solved for B's angle.
 pub(crate) fn meshed_angle(
     a_pos: Vec2,
     a_angle: f32,
@@ -25,10 +30,18 @@ pub(crate) fn meshed_angle(
     b_pos: Vec2,
     b_teeth: u8,
 ) -> f32 {
-    let phi = (b_pos - a_pos).to_angle();
-    let phase_a = (a_teeth as f32 * (phi - a_angle) / std::f32::consts::TAU).rem_euclid(1.0);
-    (phi + std::f32::consts::PI - std::f32::consts::TAU * (0.5 - phase_a) / b_teeth as f32)
-        .rem_euclid(std::f32::consts::TAU)
+    let angle_a_to_b = (b_pos - a_pos).to_angle();
+    let angle_b_to_a = angle_a_to_b + PI;
+    let single_tooth_angle_a = TAU / a_teeth as f32;
+    let single_tooth_angle_b = TAU / b_teeth as f32;
+
+    // angle from A's tooth 0 to the contact point, in teeth
+    let a_offset = (angle_a_to_b - a_angle) / single_tooth_angle_a;
+    // B needs a gap there: half a tooth out of phase with A (B is measured clockwise)
+    let b_offset = a_offset - 0.5;
+
+    let b_angle = angle_b_to_a + b_offset * single_tooth_angle_b;
+    b_angle.rem_euclid(TAU)
 }
 
 #[derive(Default, Clone, Debug)]
@@ -49,6 +62,7 @@ pub(crate) struct Rotor {
     pub teeth: u8,
 }
 
+/// Marks one tooth of a gear. The private field means only this module can construct it.
 #[derive(Component, Clone, Debug)]
 pub(crate) struct Tooth {
     _index: u8,
@@ -57,7 +71,7 @@ pub(crate) struct Tooth {
 
 /// Calculated from a circumference for the number of teeth of [`TOOTH_PITCH`] length
 fn body_radius(tooth_count: u8) -> f32 {
-    tooth_count as f32 * TOOTH_PITCH / std::f32::consts::TAU
+    tooth_count as f32 * TOOTH_PITCH / TAU
 }
 
 /// Circle through the flat tips of the teeth.
@@ -103,7 +117,7 @@ impl Gear {
 fn teeth(count: u8, body_radius: f32, color: Color) -> impl SceneList {
     (0..count)
         .map(|index| {
-            let angle = index as f32 * (std::f32::consts::TAU / count as f32);
+            let angle = index as f32 * (TAU / count as f32);
             let pos = Vec2::from_angle(angle) * body_radius;
 
             bsn! {
@@ -122,6 +136,18 @@ pub(crate) mod test_support {
     use std::f32::consts::{PI, TAU};
 
     use super::*;
+
+    /// Spawns a real gear, the same way as the scenes in lib.rs, and returns the `Gear` entity.
+    /// A non-zero `omega` makes it a driver.
+    pub(crate) fn spawn_gear(world: &mut World, teeth: u8, at: Vec2, omega: f32) -> Entity {
+        world
+            .spawn_scene(bsn! {
+                @Gear { @tooth_count: teeth, @angular_velocity: omega }
+                Transform::from_xyz(at.x, at.y, 0.0)
+            })
+            .unwrap()
+            .id()
+    }
 
     /// Checks that B has a gap exactly where A has a tooth, at the point where the gears touch.
     ///
@@ -176,7 +202,7 @@ mod tests {
 
     use bevy::{asset::AssetPlugin, mesh::VertexAttributeValues, scene::ScenePlugin};
 
-    use super::test_support::{assert_meshed, children, rotor_of};
+    use super::test_support::{assert_meshed, children, rotor_of, spawn_gear};
     use super::*;
 
     #[test]
@@ -218,15 +244,6 @@ mod tests {
         app
     }
 
-    fn spawn_gear(world: &mut World, tooth_count: u8, angular_velocity: f32) -> Entity {
-        world
-            .spawn_scene(bsn! {
-                @Gear { @tooth_count: tooth_count, @angular_velocity: angular_velocity }
-            })
-            .unwrap()
-            .id()
-    }
-
     fn named(world: &World, e: Entity, name: &str) -> bool {
         world.get::<Name>(e).is_some_and(|n| n.as_str() == name)
     }
@@ -252,7 +269,7 @@ mod tests {
     fn ten_tooth_body_is_200px_in_radius() {
         let mut app = app();
         let world = app.world_mut();
-        let gear = spawn_gear(world, 10, 0.0);
+        let gear = spawn_gear(world, 10, Vec2::ZERO, 0.0);
 
         let body = children(world, rotor_of(world, gear))
             .into_iter()
@@ -267,11 +284,11 @@ mod tests {
     fn teeth_sit_on_the_body_circle_facing_out() {
         let mut app = app();
         let world = app.world_mut();
-        let gear = spawn_gear(world, 10, 0.0);
+        let gear = spawn_gear(world, 10, Vec2::ZERO, 0.0);
 
         let teeth: Vec<_> = children(world, rotor_of(world, gear))
             .into_iter()
-            .filter(|&e| !named(world, e, "Body"))
+            .filter(|&e| world.get::<Tooth>(e).is_some())
             .collect();
         assert_eq!(teeth.len(), 10);
 
@@ -298,7 +315,7 @@ mod tests {
         let mut app = app();
         let world = app.world_mut();
 
-        let gear = spawn_gear(world, 10, 1.5);
+        let gear = spawn_gear(world, 10, Vec2::ZERO, 1.5);
         let driver = rotor_of(world, gear);
         let maybe_driver_component = world.get::<Driver>(driver);
         assert!(matches!(
@@ -306,7 +323,7 @@ mod tests {
             Some(Driver { omega: 1.5 })
         ));
 
-        let gear = spawn_gear(world, 10, 0.0);
+        let gear = spawn_gear(world, 10, Vec2::ZERO, 0.0);
         let follower = rotor_of(world, gear);
         assert!(world.get::<Driver>(follower).is_none());
         assert_eq!(world.get::<AngularVelocity>(follower).unwrap().0, 0.0);
@@ -316,7 +333,7 @@ mod tests {
     fn hub_is_outside_the_rotor_and_drawn_on_top() {
         let mut app = app();
         let world = app.world_mut();
-        let gear = spawn_gear(world, 10, 0.0);
+        let gear = spawn_gear(world, 10, Vec2::ZERO, 0.0);
 
         let hub = children(world, gear)
             .into_iter()

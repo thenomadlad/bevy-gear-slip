@@ -4,9 +4,9 @@ use avian2d::debug_render::PhysicsDebugPlugin;
 use bevy::{input::common_conditions::input_just_pressed, prelude::*};
 
 pub(super) fn plugin(app: &mut App) {
-    // Log `Screen` state transitions.
+    // Draw colliders, so you can see which gears touch.
     app.add_plugins(PhysicsDebugPlugin)
-        // .add_systems(Update, log_transitions::<Screen>)
+        // Toggle the debug overlay for UI.
         .add_systems(
             Update,
             toggle_debug_ui.run_if(input_just_pressed(TOGGLE_KEY)),

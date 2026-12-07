@@ -1,17 +1,17 @@
+use std::f32::consts::TAU;
+
 use avian2d::{
     collision::collider::{Collider, CollidingEntities},
     dynamics::rigid_body::AngularVelocity,
-    physics_transform::Position,
+    physics_transform::{Position, Rotation},
+    schedule::PhysicsSystems,
 };
 use bevy::{platform::collections::HashMap, prelude::*};
 use petgraph::{algo::tarjan_scc, graphmap::UnGraphMap};
 
-const GEAR_MESHING_TOLERANCE: f32 = 0.1;
+use crate::graphics::gear::{Gear, Rotor, TOOTH_REACH, meshed_angle};
 
-use crate::{
-    graphics::gear::{Gear, Rotor, TOOTH_REACH, meshed_angle},
-    physics::PhysicsSet,
-};
+const GEAR_MESHING_TOLERANCE: f32 = 0.1;
 
 #[derive(Component, Default, Clone, Debug)]
 pub(crate) struct Driver {
@@ -23,28 +23,11 @@ pub(crate) struct Driver {
 struct RotorGraph(UnGraphMap<Entity, ()>);
 
 impl RotorGraph {
-    fn add_link(&mut self, a: Entity, b: Entity) {
-        self.add_edge(a, b, ());
-        self.add_edge(b, a, ());
-    }
-
-    /// One subgraph per group of rotors that are connected through meshes.
+    /// The groups of rotors that are connected through meshes, one list of rotors per group.
     /// A rotor that meshes with nothing is a group of its own.
-    fn partitions(&self) -> Vec<UnGraphMap<Entity, ()>> {
+    fn partitions(&self) -> Vec<Vec<Entity>> {
         // In an undirected graph, the strongly connected components are the connected components.
         tarjan_scc(&self.0)
-            .into_iter()
-            .map(|nodes| {
-                let mut part = UnGraphMap::new();
-                for &node in &nodes {
-                    part.add_node(node);
-                    for neighbor in self.neighbors(node) {
-                        part.add_edge(node, neighbor, ());
-                    }
-                }
-                part
-            })
-            .collect()
     }
 }
 
@@ -60,16 +43,15 @@ pub(super) fn plugin(app: &mut App) {
             (
                 detect_gear_change.run_if(any_match_filter::<(With<Gear>, Changed<Transform>)>),
                 // update rotors' movements if any gear changed
-                (
-                    rebuild_rotor_graph,
-                    zero_out_non_driver_velocities,
-                    update_velocities,
-                    mark_graph_clean,
-                )
+                (rebuild_rotor_graph, update_velocities, mark_graph_clean)
                     .chain()
-                    .run_if(|dirty: Res<GraphDirty>| dirty.0)
-                    .in_set(PhysicsSet),
-            ),
+                    .run_if(|dirty: Res<GraphDirty>| dirty.0),
+            )
+                .chain()
+                // After avian's step, `CollidingEntities` and `Rotation` are current.
+                // Before its writeback, so avian copies our `Rotation` snaps to `Transform`.
+                .after(PhysicsSystems::StepSimulation)
+                .before(PhysicsSystems::Writeback),
         );
 }
 
@@ -99,8 +81,9 @@ fn rebuild_rotor_graph(
                 continue;
             };
 
+            // undirected: (a, b) and (b, a) are one edge
             if is_meshed(pos_a.0, collider_a, pos_b.0, collider_b) {
-                graph.add_link(a, b);
+                graph.add_edge(a, b, ());
             }
         }
     }
@@ -121,114 +104,146 @@ fn is_meshed(pos_a: Vec2, collider_a: &Collider, pos_b: Vec2, collider_b: &Colli
     f32::abs(overlap - TOOTH_REACH) <= GEAR_MESHING_TOLERANCE
 }
 
-fn zero_out_non_driver_velocities(all_rotors: Query<&mut AngularVelocity, With<Rotor>>) {
-    for mut angular_velocity in all_rotors {
-        angular_velocity.0 = 0.0;
-    }
+/// What the solver needs to know about one rotor, copied out of the ECS.
+#[derive(Clone, Copy)]
+struct RotorState {
+    pos: Vec2,
+    angle: f32,
+    teeth: u8,
+    /// `Some` for a driver: the speed it turns at.
+    driver_omega: Option<f32>,
+}
+
+/// What one rotor gets: a speed, and a snap angle for followers (drivers never snap).
+struct RotorPatch {
+    omega: f32,
+    snap_angle: Option<f32>,
 }
 
 fn update_velocities(
-    drivers: Query<(Entity, &Driver, &Rotor, &GlobalTransform)>,
-    mut driven: Query<(&Rotor, &GlobalTransform), Without<Driver>>,
-    mut rotor_transforms: Query<(&mut Transform, &mut AngularVelocity), With<Rotor>>,
+    mut rotors_query: Query<(
+        Entity,
+        &Rotor,
+        &Position,
+        &mut Rotation,
+        &mut AngularVelocity,
+        Option<&Driver>,
+    )>,
     rotor_graph: Res<RotorGraph>,
 ) {
-    struct ToothRotationPatch {
-        snap_angle: Option<f32>,
-        omega: f32,
-    }
+    // Copy what the solver reads. `iter()` gives read-only items, even with `&mut` in the query.
+    let rotors: HashMap<Entity, RotorState> = rotors_query
+        .iter()
+        .map(|(entity, rotor, pos, rotation, _, driver)| {
+            let state = RotorState {
+                pos: pos.0,
+                angle: rotation.as_radians(),
+                teeth: rotor.teeth,
+                driver_omega: driver.map(|driver| driver.omega),
+            };
+            (entity, state)
+        })
+        .collect();
 
-    let mut assigned_velocities = HashMap::<Entity, ToothRotationPatch>::default();
-    'outer: for partition in rotor_graph.partitions() {
-        // DFS to find the new velocities
-        let mut inserted = HashMap::<Entity, ToothRotationPatch>::default();
+    for partition in rotor_graph.partitions() {
+        // A jammed train, or one with no driver, stops: every rotor in it gets no patch.
+        let patches = solve_partition(&partition, &rotors, &rotor_graph).unwrap_or_default();
 
-        for (
-            entity,
-            &Driver { omega },
-            &Rotor {
-                teeth: driver_teeth,
-            },
-            driver_xf,
-        ) in &drivers
-        {
-            if partition.neighbors(entity).count() == 0 {
+        for rotor in partition {
+            let Ok((_, _, _, mut rotation, mut omega, _)) = rotors_query.get_mut(rotor) else {
                 continue;
-            }
+            };
+            let patch = patches.get(&rotor);
 
-            inserted.insert(
-                entity,
-                ToothRotationPatch {
-                    omega,
-                    snap_angle: None,
-                },
-            );
-            let mut stack = vec![(
-                0,
-                entity,
-                driver_xf.translation().xy(),
-                z_angle(driver_xf.rotation()),
-                driver_teeth,
-            )];
-
-            while let Some((depth, current, pos, angle, teeth)) = stack.pop() {
-                for next in partition.neighbors(current) {
-                    // Another driver: let it be
-                    let Ok((&Rotor { teeth: next_teeth }, xf)) = driven.get_mut(next) else {
-                        continue;
-                    };
-
-                    let new_depth = depth + 1;
-                    let new_omega = omega * driver_teeth as f32 / next_teeth as f32
-                        * f32::powi(-1.0, new_depth);
-                    let next_pos = xf.translation().xy();
-                    let next_angle = meshed_angle(pos, angle, teeth, next_pos, next_teeth);
-
-                    if let Some(colliding_driver) = inserted.get(&next) {
-                        if colliding_driver.omega != new_omega {
-                            continue 'outer;
-                        } else {
-                            continue;
-                        }
-                    }
-
-                    inserted.insert(
-                        next,
-                        ToothRotationPatch {
-                            omega: new_omega,
-                            snap_angle: Some(next_angle),
-                        },
-                    );
-
-                    stack.push((new_depth, next, next_pos, next_angle, next_teeth));
-                }
+            omega.0 = patch.map_or(0.0, |patch| patch.omega);
+            if let Some(snap_angle) = patch.and_then(|patch| patch.snap_angle) {
+                *rotation = Rotation::radians(snap_angle);
             }
         }
-
-        assigned_velocities.extend(inserted);
-    }
-
-    for (
-        &entity,
-        &ToothRotationPatch {
-            snap_angle,
-            omega: new_omega,
-        },
-    ) in assigned_velocities.iter()
-    {
-        let Ok((mut transform, mut omega)) = rotor_transforms.get_mut(entity) else {
-            continue;
-        };
-
-        if let Some(angle) = snap_angle {
-            transform.rotation = Quat::from_rotation_z(angle);
-        }
-        omega.0 = new_omega;
     }
 }
 
-fn z_angle(rotation: Quat) -> f32 {
-    rotation.to_euler(EulerRot::XYZ).2
+/// Speeds and snap angles for one train, by a walk out from each of its drivers.
+/// `None` if two paths disagree on a gear's speed: the train jams.
+fn solve_partition(
+    partition: &[Entity],
+    rotors: &HashMap<Entity, RotorState>,
+    graph: &UnGraphMap<Entity, ()>,
+) -> Option<HashMap<Entity, RotorPatch>> {
+    let mut patches = HashMap::<Entity, RotorPatch>::default();
+
+    for &driver_entity in partition {
+        let Some(driver) = rotors.get(&driver_entity) else {
+            continue;
+        };
+        let Some(driver_omega) = driver.driver_omega else {
+            continue;
+        };
+        patches.insert(
+            driver_entity,
+            RotorPatch {
+                omega: driver_omega,
+                snap_angle: None,
+            },
+        );
+
+        // teeth that pass the contact point per second: the same on both gears of a mesh
+        let single_tooth_angle_driver = TAU / driver.teeth as f32;
+        let driver_tooth_rate = driver_omega / single_tooth_angle_driver;
+
+        let mut stack = vec![(driver_entity, *driver, driver_tooth_rate)];
+
+        while let Some((current, current_state, current_tooth_rate)) = stack.pop() {
+            for next in graph.neighbors(current) {
+                let Some(&next_state) = rotors.get(&next) else {
+                    continue;
+                };
+                // Another driver: let it be
+                if next_state.driver_omega.is_some() {
+                    continue;
+                }
+
+                // meshed gears turn opposite ways at the same tooth rate
+                let next_tooth_rate = -current_tooth_rate;
+                let single_tooth_angle_next = TAU / next_state.teeth as f32;
+                let next_omega = next_tooth_rate * single_tooth_angle_next;
+
+                // Seen already: two paths that disagree jam the whole train. An exact `!=` is
+                // safe: every path gives ±driver_tooth_rate exactly (negation does not round),
+                // and then the same multiplication for the same gear.
+                if let Some(seen) = patches.get(&next) {
+                    if seen.omega != next_omega {
+                        return None;
+                    }
+                    continue;
+                }
+
+                let next_angle = meshed_angle(
+                    current_state.pos,
+                    current_state.angle,
+                    current_state.teeth,
+                    next_state.pos,
+                    next_state.teeth,
+                );
+                patches.insert(
+                    next,
+                    RotorPatch {
+                        omega: next_omega,
+                        snap_angle: Some(next_angle),
+                    },
+                );
+
+                // the next gear walks on from its snapped angle, not its old one
+                let snapped_next_state = RotorState {
+                    angle: next_angle,
+                    ..next_state
+                };
+                stack.push((next, snapped_next_state, next_tooth_rate));
+            }
+        }
+    }
+
+    Some(patches)
 }
 
 #[cfg(test)]
@@ -242,7 +257,7 @@ mod tests {
 
     use crate::graphics::gear::{
         meshing_distance, outer_radius,
-        test_support::{assert_meshed, rotor_of},
+        test_support::{self, assert_meshed, rotor_of},
     };
 
     use super::*;
@@ -378,11 +393,6 @@ mod tests {
         assert!(!is_meshed(Vec2::ZERO, &square, b_pos, &tip_circle(12)));
     }
 
-    #[test]
-    fn z_angle_reads_rotation_about_z() {
-        assert_close(z_angle(Quat::from_rotation_z(1.2)), 1.2, "z angle");
-    }
-
     // --- graph, on bare rotors (no avian, no scene) ---
 
     /// Only what `rebuild_rotor_graph` needs: the graph resource. No schedule runs.
@@ -396,11 +406,7 @@ mod tests {
     /// `CollidingEntities`, and [`touch_all`] fills it, because no avian runs here.
     fn spawn_rotor(world: &mut World, teeth: u8, at: Vec2) -> Entity {
         world
-            .spawn((
-                Rotor { teeth },
-                Position(at),
-                Collider::circle(outer_radius(teeth)),
-            ))
+            .spawn((Rotor { teeth }, Position(at), tip_circle(teeth)))
             .id()
     }
 
@@ -475,34 +481,14 @@ mod tests {
 
         rebuild(&mut world);
 
-        let mut parts: Vec<Vec<Entity>> = world
-            .resource::<RotorGraph>()
-            .partitions()
-            .iter()
-            .map(|part| {
-                let mut nodes: Vec<_> = part.nodes().collect();
-                nodes.sort();
-                nodes
-            })
-            .collect();
+        let mut parts = world.resource::<RotorGraph>().partitions();
+        parts.iter_mut().for_each(|part| part.sort());
         parts.sort();
 
         let mut expected = vec![vec![a, b, c], vec![d, e], vec![lone]];
         expected.iter_mut().for_each(|part| part.sort());
         expected.sort();
         assert_eq!(parts, expected);
-
-        let chain = world
-            .resource::<RotorGraph>()
-            .partitions()
-            .into_iter()
-            .find(|part| part.contains_node(a))
-            .unwrap();
-        assert_eq!(
-            chain.edge_count(),
-            2,
-            "a-b and b-c, nothing from other trains"
-        );
     }
 
     // --- behavior, on real gears with avian ---
@@ -532,13 +518,7 @@ mod tests {
     /// A non-zero `omega` makes it a driver.
     fn spawn_gear(app: &mut App, teeth: u8, at: Vec2, omega: f32) -> Entity {
         let world = app.world_mut();
-        let gear = world
-            .spawn_scene(bsn! {
-                @Gear { @tooth_count: teeth, @angular_velocity: omega }
-                Transform::from_xyz(at.x, at.y, 0.0)
-            })
-            .unwrap()
-            .id();
+        let gear = test_support::spawn_gear(world, teeth, at, omega);
         rotor_of(world, gear)
     }
 
@@ -554,9 +534,32 @@ mod tests {
         world.get::<AngularVelocity>(rotor).unwrap().0
     }
 
-    /// The angle the player sees: the rotor's rendered rotation.
+    /// The rotor's angle in avian, which avian copies to the rendered `Transform`.
     fn angle(world: &World, rotor: Entity) -> f32 {
-        z_angle(world.get::<GlobalTransform>(rotor).unwrap().rotation())
+        world.get::<Rotation>(rotor).unwrap().as_radians()
+    }
+
+    /// Turns a rotor to `radians` before the first frame, the way a spawn angle would.
+    fn set_angle(app: &mut App, rotor: Entity, radians: f32) {
+        app.world_mut()
+            .get_mut::<Transform>(rotor)
+            .unwrap()
+            .rotation = Quat::from_rotation_z(radians);
+    }
+
+    /// Three 8-tooth gears on an equilateral triangle, so every pair meshes.
+    /// The first one is a driver. Returns their rotors: [driver, b, c].
+    fn spawn_triangle(app: &mut App) -> [Entity; 3] {
+        let side = meshing_distance(8, 8);
+        let center_to_corner = side / f32::sqrt(3.0);
+        let corner =
+            |k: f32| Vec2::from_angle(f32::to_radians(90.0 + 120.0 * k)) * center_to_corner;
+
+        [
+            spawn_gear(app, 8, corner(0.0), 1.0),
+            spawn_gear(app, 8, corner(1.0), 0.0),
+            spawn_gear(app, 8, corner(2.0), 0.0),
+        ]
     }
 
     #[test]
@@ -606,6 +609,17 @@ mod tests {
         );
     }
 
+    /// A driver that meshes with nothing is a train of its own, and it must still turn.
+    #[test]
+    fn lone_driver_keeps_turning() {
+        let mut app = game_app();
+        let driver = spawn_gear(&mut app, 8, Vec2::ZERO, 1.0);
+
+        settle(&mut app);
+
+        assert_close(omega(app.world(), driver), 1.0, "lone driver ω");
+    }
+
     #[test]
     fn drivers_are_never_overwritten() {
         let mut app = game_app();
@@ -625,10 +639,7 @@ mod tests {
         let mut app = game_app();
         let driver_pos = Vec2::ZERO;
         let driver = spawn_gear(&mut app, 12, driver_pos, 1.0);
-        app.world_mut()
-            .get_mut::<Transform>(driver)
-            .unwrap()
-            .rotation = Quat::from_rotation_z(0.4);
+        set_angle(&mut app, driver, 0.4);
         let follower_pos = Vec2::from_angle(f32::to_radians(30.0)) * meshing_distance(12, 8);
         let follower = spawn_gear(&mut app, 8, follower_pos, 0.0);
 
@@ -658,10 +669,7 @@ mod tests {
         let second_pos = first_pos + first_to_second;
 
         let driver = spawn_gear(&mut app, 12, driver_pos, 1.0);
-        app.world_mut()
-            .get_mut::<Transform>(driver)
-            .unwrap()
-            .rotation = Quat::from_rotation_z(0.4);
+        set_angle(&mut app, driver, 0.4);
         let first = spawn_gear(&mut app, 8, first_pos, 0.0);
         let second = spawn_gear(&mut app, 10, second_pos, 0.0);
 
@@ -698,15 +706,7 @@ mod tests {
     #[test]
     fn odd_cycle_jams_every_gear_including_the_driver() {
         let mut app = game_app();
-
-        let side = meshing_distance(8, 8);
-        let center_to_corner = side / f32::sqrt(3.0);
-        let corner =
-            |k: f32| Vec2::from_angle(f32::to_radians(90.0 + 120.0 * k)) * center_to_corner;
-
-        let driver = spawn_gear(&mut app, 8, corner(0.0), 1.0);
-        let b = spawn_gear(&mut app, 8, corner(1.0), 0.0);
-        let c = spawn_gear(&mut app, 8, corner(2.0), 0.0);
+        let [driver, b, c] = spawn_triangle(&mut app);
 
         settle(&mut app);
 
@@ -726,22 +726,11 @@ mod tests {
     #[test]
     fn odd_cycle_leaves_every_angle_where_it_was() {
         let mut app = game_app();
-
-        let side = meshing_distance(8, 8);
-        let center_to_corner = side / f32::sqrt(3.0);
-        let corner =
-            |k: f32| Vec2::from_angle(f32::to_radians(90.0 + 120.0 * k)) * center_to_corner;
-
-        let driver = spawn_gear(&mut app, 8, corner(0.0), 1.0);
-        let b = spawn_gear(&mut app, 8, corner(1.0), 0.0);
-        let c = spawn_gear(&mut app, 8, corner(2.0), 0.0);
+        let [driver, b, c] = spawn_triangle(&mut app);
 
         let start_angles = [("driver", driver, 0.4), ("b", b, 0.1), ("c", c, -0.2)];
         for (_, rotor, start_angle) in start_angles {
-            app.world_mut()
-                .get_mut::<Transform>(rotor)
-                .unwrap()
-                .rotation = Quat::from_rotation_z(start_angle);
+            set_angle(&mut app, rotor, start_angle);
         }
 
         settle(&mut app);

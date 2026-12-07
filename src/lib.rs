@@ -156,8 +156,8 @@ fn examples_testing() -> impl Scene {
     gears.push(example_gear(8, driver + Vec2::X * (md(8, 8) + 40.0), 0.0));
     gears.push(example_gear(6, o + Vec2::X * 450.0, 0.0));
 
-    // 5. Odd loop: three gears that all mesh can never turn. Jams are not detected yet,
-    //    so expect the first path to win and teeth to overlap.
+    // 5. Odd loop: three gears that all mesh can never turn. The train jams, so all three
+    //    stay still, the driver too. They keep their spawn angles, so the teeth overlap.
     let o = Vec2::new(650.0, -500.0);
     let r = md(8, 8) / 3f32.sqrt();
     for k in 0..3 {

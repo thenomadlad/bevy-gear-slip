@@ -7,7 +7,6 @@ edition = "2024"
 [dependencies]
 # Use only features needed for a 2D game to improve compile time and size
 bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio"] }
-rand = "0.9"
 petgraph = { version = "0.8", default-features = false, features = ["std", "graphmap"] }
 # Compile out low-severity logs to improve performance.
 # Remove these features if you want to profile your game with tracy.
@@ -20,6 +19,10 @@ avian2d = "0.8.0"
 
 [target.wasm32-unknown-unknown.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[dev-dependencies]
+# Only `teeth_determine_radius` uses it.
+rand = "0.9"
 
 [features]
 # Default to a native dev build.

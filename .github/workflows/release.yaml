@@ -92,7 +92,7 @@ env:
   # Enable these to deploy on every push to `main`.
   # Make sure to set up any enabled targets. Builds will ignore warnings.
   # Warning: If you use private repositories, this will eat through your available worker minutes quickly.
-  continuous_deployment_to_itch: false
+  continuous_deployment_to_itch: true
   continuous_deployment_to_github_pages: false
 
 jobs:
@@ -343,7 +343,8 @@ jobs:
   # Deploy to itch.io.
   deploy-to-itch:
     runs-on: ubuntu-latest
-    needs: build
+    # list every job read through `needs.*` below, not only `build`
+    needs: [forward-env, get-version, build]
     if: ${{ (inputs.deploy_to_itch || (github.event_name == 'push' && needs.forward-env.outputs.continuous_deployment_to_itch == 'true')) && needs.forward-env.outputs.itch_page != '' }}
 
     steps:
@@ -375,7 +376,7 @@ jobs:
   # Deploy to GitHub Pages.
   deploy-to-github-pages:
     runs-on: ubuntu-latest
-    needs: build
+    needs: [forward-env, build]
     permissions:
       # Required to deploy to GitHub Pages.
       pages: write

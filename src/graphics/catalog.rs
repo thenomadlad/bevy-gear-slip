@@ -18,7 +18,7 @@
 
 use bevy::prelude::*;
 
-use crate::graphics::gear::{Link, RotorProps, layer_color};
+use super::gear::{Link, RotorProps, layer_color};
 
 /// Every rotor on the menu declares its own color, by role, lighter for each layer up: a free
 /// rotor is teal, a motor is amber, and a rotor locked to another is violet. Repaint any dish

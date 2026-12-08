@@ -6,7 +6,7 @@ edition = "2024"
 
 [dependencies]
 # Use only features needed for a 2D game to improve compile time and size
-bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio"] }
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui"] }
 petgraph = { version = "0.8", default-features = false, features = ["std", "graphmap"] }
 # Compile out low-severity logs to improve performance.
 # Remove these features if you want to profile your game with tracy.
@@ -107,6 +107,7 @@ inherits = "release"
 # Slightly slows compile times, great improvements to file size and runtime performance.
 opt-level = "s"
 # Strip all debugging information from the binary to slightly reduce file size.
+# (`strip = true` also removes symbol names, but the CLI's wasm-opt step then rejects the file.)
 strip = "debuginfo"
 
 # Optimize for build time in CI.

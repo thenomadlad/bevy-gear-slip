@@ -17,9 +17,11 @@ fn page() -> impl Scene {
         button("Demo", ButtonAction::GoTo(Screen::Demo)),
         button("Settings", ButtonAction::GoTo(Screen::Settings)),
     ];
-    // a web page cannot close its own tab
-    #[cfg(not(target_arch = "wasm32"))]
-    buttons.push(button("Quit", ButtonAction::Quit));
+    // a web page cannot close its own tab. `cfg!` (not `#[cfg]`) still compiles the push
+    // on the web, so `Quit` and `mut` stay in use there.
+    if cfg!(not(target_arch = "wasm32")) {
+        buttons.push(button("Quit", ButtonAction::Quit));
+    }
 
     page_column(Screen::Menu, "Gear Slip", buttons)
 }

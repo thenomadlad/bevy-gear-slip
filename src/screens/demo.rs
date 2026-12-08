@@ -313,7 +313,7 @@ fn example_gear(gear: ExampleGear) -> impl Scene {
     let body = FREE_COLOR;
     // `bsn!` props take plain variables, not field paths
     let Placement { at, rotors } = placement;
-    let clutch_or_none = clutch.then(|| bsn! { ClutchDemo });
+    let clutch_or_none = clutch.then_some(bsn! { ClutchDemo });
 
     bsn! {
         @Gear {

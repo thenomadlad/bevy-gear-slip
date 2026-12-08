@@ -317,6 +317,10 @@ fn same_speed(a: f32, b: f32) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::neg_multiply,
+    reason = "`-1.0 *` is the on-paper direction flip"
+)]
 mod tests {
     use std::{f32::consts::TAU, time::Duration};
 
